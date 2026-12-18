@@ -15,6 +15,7 @@
 import inspect
 import os
 import warnings
+from enum import Enum, IntEnum
 from textwrap import dedent
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -525,6 +526,43 @@ class TestTool:
 
         assert get_weather.inputs["unit"]["type"] == "string"
         assert get_weather.inputs["unit"]["enum"] == ["celsius", "fahrenheit"]
+
+    def test_tool_supports_string_enum(self):
+        class Unit(str, Enum):
+            CELSIUS = "celsius"
+            FAHRENHEIT = "fahrenheit"
+
+        @tool
+        def get_weather(unit: Unit) -> str:
+            """
+            Get weather in the next days at given location.
+
+            Args:
+                unit: The unit of temperature
+            """
+            return Unit(unit).value
+
+        assert get_weather.inputs["unit"]["type"] == "string"
+        assert get_weather.inputs["unit"]["enum"] == ["celsius", "fahrenheit"]
+        assert get_weather("celsius") == "celsius"
+
+    def test_tool_supports_int_enum(self):
+        class Level(IntEnum):
+            LOW = 1
+            HIGH = 2
+
+        @tool
+        def get_level(level: Level) -> None:
+            """
+            Get a level.
+
+            Args:
+                level: The level
+            """
+            return
+
+        assert get_level.inputs["level"]["type"] == "integer"
+        assert get_level.inputs["level"]["enum"] == [1, 2]
 
     def test_tool_supports_numeric_literal(self):
         @tool

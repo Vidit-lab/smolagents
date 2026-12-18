@@ -28,6 +28,7 @@ import re
 import types
 from collections.abc import Callable
 from copy import copy
+from enum import Enum
 from typing import (
     Any,
     Literal,
@@ -328,6 +329,10 @@ def _parse_type_hint(hint: type) -> dict:
     args = get_args(hint)
 
     if origin is None:
+        if isinstance(hint, type) and issubclass(hint, Enum):
+            # Same schema as Literal: the type of the member values, plus the allowed values
+            values = [member.value for member in hint]
+            return {**_parse_union_type({type(value) for value in values}), "enum": values}
         try:
             return _get_json_schema_type(hint)
         except KeyError:
