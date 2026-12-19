@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 import docker
 import PIL.Image
 import pytest
+import requests
+import websocket
 from rich.console import Console
 
 from smolagents.default_tools import FinalAnswerTool, WikipediaSearchTool
@@ -115,6 +117,27 @@ class TestE2BExecutorUnit:
             "template": "dummy-template-id",
             "timeout": 60,
         }
+
+    @pytest.mark.parametrize("error", [TimeoutError("pip install timed out"), KeyboardInterrupt()])
+    def test_sandbox_killed_when_init_fails_after_creation(self, error):
+        logger = MagicMock()
+        with patch("e2b_code_interpreter.Sandbox") as mock_sandbox:
+            sandbox = mock_sandbox.create.return_value
+            sandbox.run_code.side_effect = error
+            with pytest.raises(type(error)):
+                E2BExecutor(additional_imports=["pandas"], logger=logger, api_key="dummy-api-key")
+        sandbox.kill.assert_called_once()
+
+    def test_failed_teardown_during_init_keeps_original_error(self):
+        logger = MagicMock()
+        with patch("e2b_code_interpreter.Sandbox") as mock_sandbox:
+            sandbox = mock_sandbox.create.return_value
+            sandbox.sandbox_id = "sbx-123"
+            sandbox.run_code.side_effect = TimeoutError("pip install timed out")
+            sandbox.kill.side_effect = RuntimeError("rate limited")
+            with pytest.raises(TimeoutError, match="pip install timed out"):
+                E2BExecutor(additional_imports=["pandas"], logger=logger, api_key="dummy-api-key")
+        assert "sbx-123" in logger.log_error.call_args.args[0]
 
     def test_cleanup(self):
         """Test that the cleanup method properly shuts down the sandbox"""
@@ -472,6 +495,61 @@ class TestModalExecutorUnit:
         executor.run_code_raise_errors("1 + 2")
         executor.cleanup()
         mock_sandbox.terminate.assert_called()
+
+    @pytest.mark.parametrize(
+        "failing_step, error",
+        [
+            ("tunnels", RuntimeError("tunnel not ready")),
+            ("healthcheck", RuntimeError("Unable to connect to sandbox")),
+            ("create_kernel", requests.ConnectionError("kernel gateway unreachable")),
+            ("install", websocket.WebSocketBadStatusException("Handshake status 502", 502)),
+            ("install", KeyboardInterrupt()),
+        ],
+    )
+    @patch("requests.post")
+    @patch("requests.get")
+    @patch("modal.App.lookup")
+    @patch("modal.Sandbox.create")
+    def test_sandbox_terminated_when_init_fails_after_creation(
+        self, mock_sandbox_create, mock_app_lookup, mock_get, mock_post, failing_step, error
+    ):
+        pytest.importorskip("modal")
+        mock_sandbox = mock_sandbox_create.return_value
+        mock_sandbox.tunnels.return_value = {8888: MagicMock(host="r4234.modal.host")}
+        mock_get.return_value.status_code = 200
+        mock_post.return_value.status_code = 201
+        mock_post.return_value.json.return_value = {"id": "test-kernel-id"}
+        if failing_step == "tunnels":
+            mock_sandbox.tunnels.side_effect = error
+        elif failing_step == "healthcheck":
+            mock_get.side_effect = error
+        elif failing_step == "create_kernel":
+            mock_post.side_effect = error
+
+        with patch("websocket.create_connection", side_effect=error if failing_step == "install" else None):
+            with pytest.raises(type(error)):
+                ModalExecutor(additional_imports=["pandas"], logger=MagicMock())
+        mock_sandbox.terminate.assert_called_once()
+
+    @patch("requests.post")
+    @patch("requests.get")
+    @patch("modal.App.lookup")
+    @patch("modal.Sandbox.create")
+    def test_failed_teardown_during_init_keeps_original_error(
+        self, mock_sandbox_create, mock_app_lookup, mock_get, mock_post
+    ):
+        pytest.importorskip("modal")
+        logger = MagicMock()
+        mock_sandbox = mock_sandbox_create.return_value
+        mock_sandbox.object_id = "sb-123"
+        mock_sandbox.tunnels.return_value = {8888: MagicMock(host="r4234.modal.host")}
+        mock_get.return_value.status_code = 200
+        mock_post.side_effect = requests.ConnectionError("kernel gateway unreachable")
+        mock_sandbox.terminate.side_effect = RuntimeError("rate limited")
+
+        with pytest.raises(requests.ConnectionError, match="kernel gateway unreachable"):
+            ModalExecutor(additional_imports=[], logger=logger)
+        assert "sb-123" in logger.log_error.call_args.args[0]
 
 
 class TestBlaxelExecutorUnit:

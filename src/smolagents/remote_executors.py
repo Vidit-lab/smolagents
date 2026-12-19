@@ -368,7 +368,11 @@ class E2BExecutor(RemotePythonExecutor):
             self.sandbox = Sandbox.create(**kwargs)
         else:
             self.sandbox = Sandbox(**kwargs)
-        self.installed_packages = self.install_packages(additional_imports)
+        try:
+            self.installed_packages = self.install_packages(additional_imports)
+        except BaseException:
+            self.cleanup()
+            raise
         self.logger.log("E2B is running", level=LogLevel.INFO)
 
     def run_code_raise_errors(self, code: str) -> CodeOutput:
@@ -444,7 +448,8 @@ class E2BExecutor(RemotePythonExecutor):
                 self.logger.log("Sandbox cleanup completed", level=LogLevel.INFO)
                 del self.sandbox
         except Exception as e:
-            self.logger.log_error(f"Error during cleanup: {e}")
+            sandbox_id = getattr(getattr(self, "sandbox", None), "sandbox_id", "unknown")
+            self.logger.log_error(f"Error killing E2B sandbox {sandbox_id}: {e}")
 
 
 def _websocket_send_execute_request(code: str, ws) -> str:
@@ -800,15 +805,18 @@ class ModalExecutor(RemotePythonExecutor):
             *entrypoint,
             **create_kwargs,
         )
+        try:
+            tunnel = self.sandbox.tunnels()[port]
+            self.logger.log(f"Waiting for Modal sandbox on {tunnel.host}:{port}", level=LogLevel.INFO)
+            self._wait_for_server(tunnel.host, token)
 
-        tunnel = self.sandbox.tunnels()[port]
-        self.logger.log(f"Waiting for Modal sandbox on {tunnel.host}:{port}", level=LogLevel.INFO)
-        self._wait_for_server(tunnel.host, token)
-
-        self.logger.log("Starting Jupyter kernel", level=LogLevel.INFO)
-        kernel_id = _create_kernel_http(f"https://{tunnel.host}/api/kernels?token={token}", logger)
-        self.ws_url = f"wss://{tunnel.host}/api/kernels/{kernel_id}/channels?token={token}"
-        self.installed_packages = self.install_packages(additional_imports)
+            self.logger.log("Starting Jupyter kernel", level=LogLevel.INFO)
+            kernel_id = _create_kernel_http(f"https://{tunnel.host}/api/kernels?token={token}", logger)
+            self.ws_url = f"wss://{tunnel.host}/api/kernels/{kernel_id}/channels?token={token}"
+            self.installed_packages = self.install_packages(additional_imports)
+        except BaseException:
+            self.cleanup()
+            raise
 
     def run_code_raise_errors(self, code: str) -> CodeOutput:
         """
@@ -827,8 +835,14 @@ class ModalExecutor(RemotePythonExecutor):
 
     def cleanup(self):
         """Clean up the Modal sandbox by terminating it."""
-        if hasattr(self, "sandbox"):
+        if not hasattr(self, "sandbox"):
+            return
+        try:
             self.sandbox.terminate()
+            del self.sandbox
+        except Exception as e:
+            sandbox_id = getattr(self.sandbox, "object_id", "unknown")
+            self.logger.log_error(f"Error terminating Modal sandbox {sandbox_id}: {e}")
 
     def delete(self):
         """Ensure cleanup on deletion."""
