@@ -1,5 +1,7 @@
 import importlib
 import io
+import json
+import time
 from textwrap import dedent
 from unittest.mock import MagicMock, patch
 
@@ -7,6 +9,7 @@ import docker
 import PIL.Image
 import pytest
 from rich.console import Console
+from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from smolagents.default_tools import FinalAnswerTool, WikipediaSearchTool
 from smolagents.local_python_executor import CodeOutput
@@ -17,6 +20,9 @@ from smolagents.remote_executors import (
     E2BExecutor,
     ModalExecutor,
     RemotePythonExecutor,
+    _websocket_connect,
+    _websocket_run_code_raise_errors,
+    _websocket_wait_for_restarted_kernel,
 )
 from smolagents.serialization import SerializationError
 from smolagents.utils import AgentError
@@ -85,6 +91,157 @@ class TestRemotePythonExecutor:
         assert executor.run_code_raise_errors.call_count == 2
         assert "!pip install wikipedia-api" == executor.run_code_raise_errors.call_args_list[0].args[0]
         assert "class WikipediaSearchTool(Tool)" in executor.run_code_raise_errors.call_args_list[1].args[0]
+
+
+class FakeKernelWebSocket:
+    """Plays a Jupyter kernel gateway: replies to an execute request with scripted frames.
+
+    Each reply is a message dict, or an exception to raise from `recv`. With no reply left, `recv` times out.
+    """
+
+    def __init__(self, replies, replies_to_interrupt=(), kernel_ready=True):
+        self._replies, self._replies_to_interrupt = replies, replies_to_interrupt
+        self.kernel_ready = kernel_ready
+        self.sent, self.queue = [], []
+
+    def send(self, data):
+        msg = json.loads(data)
+        self.sent.append(msg)
+        if msg["header"]["msg_type"] == "execute_request":
+            self.msg_id = msg["header"]["msg_id"]
+            self.queue.extend(self._replies(self.msg_id))
+        elif msg["header"]["msg_type"] == "interrupt_request":
+            self.queue.extend(self._replies_to_interrupt(self.msg_id) if self._replies_to_interrupt else [])
+        elif msg["header"]["msg_type"] == "kernel_info_request" and self.kernel_ready:
+            info_id = msg["header"]["msg_id"]
+            self.queue.extend(
+                [
+                    kernel_status("busy", info_id),
+                    {"msg_type": "kernel_info_reply", "parent_header": {"msg_id": info_id}, "content": {}},
+                    kernel_status("idle", info_id),
+                ]
+            )
+
+    def settimeout(self, timeout):
+        pass
+
+    def recv(self):
+        if not self.queue:
+            raise WebSocketTimeoutException("timed out")
+        reply = self.queue.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return json.dumps(reply)
+
+
+def kernel_status(state, parent_msg_id=None):
+    return {
+        "msg_type": "status",
+        "parent_header": {"msg_id": parent_msg_id} if parent_msg_id else {},
+        "content": {"execution_state": state},
+    }
+
+
+class TestWebsocketRunCode:
+    def test_returns_output_with_timeout_set(self):
+        ws = FakeKernelWebSocket(
+            lambda msg_id: [
+                {"msg_type": "stream", "parent_header": {"msg_id": msg_id}, "content": {"text": "hi\n"}},
+                {
+                    "msg_type": "execute_result",
+                    "parent_header": {"msg_id": msg_id},
+                    "content": {"data": {"text/plain": "2"}},
+                },
+                kernel_status("idle", msg_id),
+            ]
+        )
+        output = _websocket_run_code_raise_errors("1 + 1", ws, MagicMock(), timeout_seconds=5)
+        assert output == CodeOutput(output="2", logs="hi\n", is_final_answer=False)
+
+    @pytest.mark.parametrize("state", ["restarting", "dead"])
+    def test_kernel_death_raises_instead_of_hanging(self, state):
+        # The gateway reports a crashed kernel with an unparented status message and never replies to the request.
+        ws = FakeKernelWebSocket(lambda msg_id: [kernel_status("busy", msg_id), kernel_status(state)])
+        with pytest.raises(AgentError, match="kernel died"):
+            _websocket_run_code_raise_errors("import os; os._exit(1)", ws, MagicMock())
+
+    def test_kernel_restart_waits_until_the_new_kernel_answers(self):
+        # Requests sent while the kernel restarts can be lost, so the error is only raised once it answers again.
+        ws = FakeKernelWebSocket(lambda msg_id: [kernel_status("busy", msg_id), kernel_status("restarting")])
+        with pytest.raises(AgentError, match="kernel died .* and was restarted"):
+            _websocket_run_code_raise_errors("import os; os._exit(1)", ws, MagicMock())
+        assert ws.sent[-1]["header"]["msg_type"] == "kernel_info_request"
+
+    def test_wait_for_restarted_kernel_is_bounded(self):
+        ws = FakeKernelWebSocket(lambda msg_id: [], kernel_ready=False)
+        start = time.monotonic()
+        assert _websocket_wait_for_restarted_kernel(ws, MagicMock(), timeout_seconds=0.3) is False
+        assert time.monotonic() - start < 1
+
+    def test_timeout_interrupts_the_kernel(self):
+        ws = FakeKernelWebSocket(
+            lambda msg_id: [kernel_status("busy", msg_id)],
+            replies_to_interrupt=lambda msg_id: [kernel_status("idle", msg_id)],
+        )
+        with pytest.raises(AgentError, match="maximum execution time of 0.1 seconds and was interrupted"):
+            _websocket_run_code_raise_errors("while True: pass", ws, MagicMock(), timeout_seconds=0.1)
+        interrupt = ws.sent[-1]
+        assert interrupt["header"]["msg_type"] == "interrupt_request"
+        assert interrupt["channel"] == "control"
+
+    def test_timeout_reports_a_kernel_that_ignores_the_interrupt(self):
+        ws = FakeKernelWebSocket(lambda msg_id: [kernel_status("busy", msg_id)])
+        with pytest.raises(AgentError, match="did not stop when interrupted"):
+            _websocket_run_code_raise_errors("while True: pass", ws, MagicMock(), timeout_seconds=0.1)
+
+    @pytest.mark.parametrize(
+        "reply", [WebSocketConnectionClosedException("lost"), ConnectionResetError("reset")], ids=["closed", "reset"]
+    )
+    def test_lost_connection_raises_agent_error(self, reply):
+        ws = FakeKernelWebSocket(lambda msg_id: [kernel_status("busy", msg_id), reply])
+        with pytest.raises(AgentError, match="Lost the connection to the remote kernel"):
+            _websocket_run_code_raise_errors("1 + 1", ws, MagicMock())
+
+    def test_aborted_request_raises_instead_of_returning_none(self):
+        ws = FakeKernelWebSocket(
+            lambda msg_id: [
+                {"msg_type": "execute_reply", "parent_header": {"msg_id": msg_id}, "content": {"status": "aborted"}},
+                kernel_status("idle", msg_id),
+            ]
+        )
+        with pytest.raises(AgentError, match="aborted the code without running it"):
+            _websocket_run_code_raise_errors("1 + 1", ws, MagicMock())
+
+    @pytest.mark.parametrize("timeout_seconds", [0, -1])
+    def test_rejects_non_positive_timeout(self, timeout_seconds):
+        ws = FakeKernelWebSocket(lambda msg_id: [kernel_status("idle", msg_id)])
+        with pytest.raises(ValueError, match="timeout_seconds must be a positive number"):
+            _websocket_run_code_raise_errors("1 + 1", ws, MagicMock(), timeout_seconds=timeout_seconds)
+        assert ws.sent == []
+
+    def test_streamed_output_does_not_extend_the_deadline(self):
+        # A kernel that keeps printing must still be stopped at the deadline, not once per quiet period.
+        stream = {"msg_type": "stream", "content": {"text": "."}}
+        ws = FakeKernelWebSocket(
+            lambda msg_id: [{**stream, "parent_header": {"msg_id": msg_id}}] * 1000,
+            replies_to_interrupt=lambda msg_id: [kernel_status("idle", msg_id)],
+        )
+        ws.recv = (lambda recv: lambda: (time.sleep(0.01), recv())[1])(ws.recv)
+        send, interrupted_at = ws.send, []
+        ws.send = lambda data: (
+            interrupted_at.append(time.monotonic()) if "interrupt_request" in data else None,
+            send(data),
+        )
+        start = time.monotonic()
+        with pytest.raises(AgentError, match="maximum execution time"):
+            _websocket_run_code_raise_errors("while True: print('.')", ws, MagicMock(), timeout_seconds=0.1)
+        assert interrupted_at and interrupted_at[0] - start < 1
+
+    def test_connect_timeout_raises_agent_error(self):
+        with patch("websocket.create_connection", side_effect=WebSocketTimeoutException("timed out")) as connect:
+            with pytest.raises(AgentError, match="Could not connect to the remote kernel within 3 seconds"):
+                _websocket_connect("ws://kernel", 3, MagicMock())
+        assert connect.call_args.kwargs["timeout"] == 3
 
 
 class TestE2BExecutorUnit:

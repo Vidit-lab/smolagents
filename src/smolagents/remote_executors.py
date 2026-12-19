@@ -478,7 +478,132 @@ def _websocket_send_execute_request(code: str, ws) -> str:
     return msg_id
 
 
-def _websocket_run_code_raise_errors(code: str, ws, logger, allow_pickle: bool = False) -> CodeOutput:
+def _websocket_send_interrupt_request(ws) -> None:
+    """Ask the kernel, over its control channel, to interrupt the code it is running."""
+    interrupt_request = {
+        "header": {
+            "msg_id": str(uuid.uuid4()),
+            "username": "anonymous",
+            "session": str(uuid.uuid4()),
+            "msg_type": "interrupt_request",
+            "version": "5.0",
+        },
+        "parent_header": {},
+        "metadata": {},
+        "content": {},
+        "channel": "control",
+    }
+    ws.send(json.dumps(interrupt_request))
+
+
+def _websocket_connect(ws_url: str, timeout_seconds: float | None, logger, **kwargs):
+    """Open a websocket to the kernel, failing instead of blocking past `timeout_seconds` during the handshake."""
+    from websocket import WebSocketTimeoutException, create_connection
+
+    try:
+        return create_connection(ws_url, timeout=timeout_seconds, **kwargs)
+    except (WebSocketTimeoutException, TimeoutError) as e:
+        raise AgentError(
+            f"Could not connect to the remote kernel within {timeout_seconds} seconds: {e}", logger
+        ) from e
+
+
+def _websocket_recv(ws, deadline: float | None, logger) -> str | None:
+    """Receive one frame, or return `None` once the deadline has passed. Raise on a closed connection."""
+    from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
+
+    try:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ws.settimeout(remaining)
+        frame = ws.recv()
+    except WebSocketTimeoutException:
+        return None
+    except (WebSocketConnectionClosedException, ConnectionError) as e:
+        raise AgentError(
+            f"Lost the connection to the remote kernel before the code finished executing: {e}", logger
+        ) from e
+    if not frame:
+        raise AgentError("The remote kernel closed the connection before the code finished executing.", logger)
+    return frame
+
+
+def _websocket_wait_for_restarted_kernel(ws, logger, timeout_seconds: float = 30.0) -> bool:
+    """Wait until a kernel that was just restarted answers on both its shell and IOPub channels.
+
+    Right after a restart, requests can be lost and IOPub messages dropped, so the next execution would never see
+    its reply. Like `jupyter_client`'s `wait_for_ready`, send `kernel_info_request` until the shell reply and an
+    IOPub status message for it both arrive.
+
+    Returns:
+        `bool`: Whether the kernel became ready within `timeout_seconds`.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while time.monotonic() < deadline:
+            msg_id = str(uuid.uuid4())
+            ws.send(
+                json.dumps(
+                    {
+                        "header": {
+                            "msg_id": msg_id,
+                            "username": "anonymous",
+                            "session": str(uuid.uuid4()),
+                            "msg_type": "kernel_info_request",
+                            "version": "5.0",
+                        },
+                        "parent_header": {},
+                        "metadata": {},
+                        "content": {},
+                        "channel": "shell",
+                    }
+                )
+            )
+            got_reply = got_iopub = False
+            attempt_deadline = min(deadline, time.monotonic() + 1.0)
+            while (frame := _websocket_recv(ws, attempt_deadline, logger)) is not None:
+                msg = json.loads(frame)
+                if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                    continue
+                got_reply = got_reply or msg.get("msg_type") == "kernel_info_reply"
+                got_iopub = got_iopub or msg.get("msg_type") == "status"
+                if got_reply and got_iopub:
+                    return True
+    except Exception as e:
+        logger.log_error(f"Could not check that the restarted remote kernel is ready: {e}")
+    return False
+
+
+def _websocket_interrupt_execution(ws, msg_id: str, logger, grace_seconds: float = 5.0) -> bool:
+    """Interrupt a request that ran out of time, and wait briefly for the kernel to finish it.
+
+    Without the interrupt the kernel stays busy and every later request queues behind this one. Waiting for the
+    interrupted request to end keeps the kernel from aborting the next request it receives.
+
+    Returns:
+        `bool`: Whether the kernel stopped the request within `grace_seconds`.
+    """
+    try:
+        _websocket_send_interrupt_request(ws)
+        deadline = time.monotonic() + grace_seconds
+        while (frame := _websocket_recv(ws, deadline, logger)) is not None:
+            msg = json.loads(frame)
+            if (
+                msg.get("parent_header", {}).get("msg_id") == msg_id
+                and msg.get("msg_type") == "status"
+                and msg.get("content", {}).get("execution_state") == "idle"
+            ):
+                return True
+    except Exception as e:
+        logger.log_error(f"Could not interrupt the remote kernel: {e}")
+    return False
+
+
+def _websocket_run_code_raise_errors(
+    code: str, ws, logger, allow_pickle: bool = False, timeout_seconds: float | None = None
+) -> CodeOutput:
     """Run code over a websocket.
 
     Args:
@@ -486,11 +611,16 @@ def _websocket_run_code_raise_errors(code: str, ws, logger, allow_pickle: bool =
         ws (`websocket.WebSocket`): Websocket instance.
         logger (`Logger`): Logger instance.
         allow_pickle (`bool`, default `False`): Whether to allow pickle deserialization.
+        timeout_seconds (`float`, *optional*): Maximum time to wait for the code to finish executing. If `None`,
+            waits until the kernel reports completion or death, or the connection closes.
 
     Returns:
         `CodeOutput`
     """
+    if timeout_seconds is not None and timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be a positive number or None, got {timeout_seconds}")
     try:
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         # Send execute request
         msg_id = _websocket_send_execute_request(code, ws)
 
@@ -500,7 +630,31 @@ def _websocket_run_code_raise_errors(code: str, ws, logger, allow_pickle: bool =
         is_final_answer = False
 
         while True:
-            msg = json.loads(ws.recv())
+            frame = _websocket_recv(ws, deadline, logger)
+            if frame is None:
+                if _websocket_interrupt_execution(ws, msg_id, logger):
+                    outcome = "and was interrupted."
+                else:
+                    outcome = "and did not stop when interrupted: later executions may time out until it ends."
+                raise AgentError(
+                    f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds {outcome}",
+                    logger,
+                )
+            msg = json.loads(frame)
+            # The kernel gateway reports a kernel crash (e.g. an OOM kill) as a status message with no parent:
+            # no reply to this request will ever arrive, so stop waiting instead of blocking forever.
+            execution_state = msg.get("content", {}).get("execution_state")
+            if msg.get("msg_type") == "status" and execution_state in ("restarting", "dead"):
+                # Wait for the restarted kernel, so that the next execution is not sent into the restart and lost.
+                if execution_state == "restarting" and _websocket_wait_for_restarted_kernel(ws, logger):
+                    outcome = "was restarted"
+                else:
+                    outcome = "may not be ready yet"
+                raise AgentError(
+                    "The remote Python kernel died while executing the code (for example, it ran out of memory)"
+                    f" and {outcome}: variables, imports and tools defined in it are lost.",
+                    logger,
+                )
             parent_msg_id = msg.get("parent_header", {}).get("msg_id")
             # Skip unrelated messages
             if parent_msg_id != msg_id:
@@ -519,6 +673,12 @@ def _websocket_run_code_raise_errors(code: str, ws, logger, allow_pickle: bool =
                     is_final_answer = True
                 else:
                     raise AgentError("\n".join(msg_content.get("traceback", [])), logger)
+            elif msg_type == "execute_reply" and msg_content.get("status") == "aborted":
+                raise AgentError(
+                    "The remote kernel aborted the code without running it, because an earlier execution failed"
+                    " or was interrupted. Run it again.",
+                    logger,
+                )
             elif msg_type == "status" and msg_content["execution_state"] == "idle":
                 break
 
@@ -567,6 +727,7 @@ class DockerExecutor(RemotePythonExecutor):
         build_new_image (`bool`, default `True`): Whether to rebuild a new image even if it already exists.
         container_run_kwargs (`dict`, *optional*): Additional keyword arguments to pass to the Docker container run command.
         dockerfile_content (`str`, *optional*): Custom Dockerfile content. If `None`, uses default.
+        timeout_seconds (`float`, *optional*): Maximum time in seconds to wait for each code execution. If `None` (default), waits without limit.
     """
 
     def __init__(
@@ -580,8 +741,10 @@ class DockerExecutor(RemotePythonExecutor):
         build_new_image: bool = True,
         container_run_kwargs: dict[str, Any] | None = None,
         dockerfile_content: str | None = None,
+        timeout_seconds: float | None = None,
     ):
         super().__init__(additional_imports, logger, allow_pickle)
+        self.timeout_seconds = timeout_seconds
         try:
             import docker
         except ModuleNotFoundError:
@@ -686,10 +849,8 @@ class DockerExecutor(RemotePythonExecutor):
         Returns:
             `CodeOutput`: Code output containing the result, logs, and whether it is the final answer.
         """
-        from websocket import create_connection
-
-        with closing(create_connection(self.ws_url)) as ws:
-            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle)
+        with closing(_websocket_connect(self.ws_url, self.timeout_seconds, self.logger)) as ws:
+            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle, self.timeout_seconds)
 
     def cleanup(self):
         """Clean up the Docker container and resources."""
@@ -741,6 +902,7 @@ class ModalExecutor(RemotePythonExecutor):
         create_kwargs (`dict`, *optional*): Additional keyword arguments to pass to the Modal Sandbox create command. See
             `modal.Sandbox.create` [docs](https://modal.com/docs/reference/modal.Sandbox#create) for all the
             keyword arguments.
+        timeout_seconds (`float`, *optional*): Maximum time in seconds to wait for each code execution. If `None` (default), waits without limit.
     """
 
     _ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -753,8 +915,10 @@ class ModalExecutor(RemotePythonExecutor):
         app_name: str = "smolagent-executor",
         port: int = 8888,
         create_kwargs: Optional[dict] = None,
+        timeout_seconds: float | None = None,
     ):
         super().__init__(additional_imports, logger, allow_pickle)
+        self.timeout_seconds = timeout_seconds
         self.port = port
         try:
             import modal
@@ -820,10 +984,8 @@ class ModalExecutor(RemotePythonExecutor):
         Returns:
             `CodeOutput`: Code output containing the result, logs, and whether it is the final answer.
         """
-        from websocket import create_connection
-
-        with closing(create_connection(self.ws_url)) as ws:
-            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle)
+        with closing(_websocket_connect(self.ws_url, self.timeout_seconds, self.logger)) as ws:
+            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle, self.timeout_seconds)
 
     def cleanup(self):
         """Clean up the Modal sandbox by terminating it."""
@@ -877,6 +1039,7 @@ class BlaxelExecutor(RemotePythonExecutor):
         memory (`int`, default `4096`): Memory allocation in MB.
         ttl (`str`, *optional*): Time to live in seconds.
         region (`str`, *optional*): Deployment region. If not specified, Blaxel chooses default.
+        timeout_seconds (`float`, *optional*): Maximum time in seconds to wait for each code execution. If `None` (default), waits without limit.
     """
 
     def __init__(
@@ -889,8 +1052,10 @@ class BlaxelExecutor(RemotePythonExecutor):
         memory: int = 4096,
         ttl: str | None = None,
         region: Optional[str] = None,
+        timeout_seconds: float | None = None,
     ):
         super().__init__(additional_imports, logger, allow_pickle=allow_pickle)
+        self.timeout_seconds = timeout_seconds
 
         try:
             import blaxel  # noqa: F401
@@ -971,13 +1136,12 @@ class BlaxelExecutor(RemotePythonExecutor):
             `CodeOutput`: Code output containing the result, logs, and whether it is the final answer.
         """
         from blaxel.core import settings
-        from websocket import create_connection
 
         headers = []
         for key, value in settings.headers.items():
             headers.append(f"{key}: {value}")
-        with closing(create_connection(self.ws_url, header=headers)) as ws:
-            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle)
+        with closing(_websocket_connect(self.ws_url, self.timeout_seconds, self.logger, header=headers)) as ws:
+            return _websocket_run_code_raise_errors(code, ws, self.logger, self.allow_pickle, self.timeout_seconds)
 
     def install_packages(self, additional_imports: list[str]) -> list[str]:
         """Helper method to install packages asynchronously."""
